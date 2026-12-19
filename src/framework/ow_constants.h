@@ -457,6 +457,12 @@ namespace OpenWifi::RESTAPI::Errors {
 	static const struct msg OIDC_IDENTITY_CONFLICT {
 		1509, "This account is already linked to another OIDC identity."
 	};
+	static const struct msg OIDC_EMAIL_IN_USE {
+		1510, "An account with this e-mail address already exists and cannot be linked."
+	};
+	static const struct msg OIDC_CHALLENGE_INVALID {
+		1511, "OIDC login requires a valid S256 code_challenge."
+	};
 
     static const struct msg SimulationDoesNotExist {
         7000, "Simulation Instance ID does not exist."

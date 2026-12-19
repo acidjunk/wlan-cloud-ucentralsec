@@ -208,7 +208,7 @@ configProperties:
   oidc.enabled: "false"
   oidc.issuer: ""
   oidc.scopes: openid
-  oidc.link.by.email: "true"
+  oidc.link.by.email: "false"
   oidc.role.sync: "true"
   oidc.claim.roles: groups
   oidc.claim.email: email
@@ -225,6 +225,7 @@ configProperties:
   #oidc.client.id: ""
   #oidc.client.secret: ""
   #oidc.exchange.secret: ""
+  #oidc.state.key: ""
   # Mailer
   mailer.username: no-reply@arilia.com
   mailer.password: "**************************"

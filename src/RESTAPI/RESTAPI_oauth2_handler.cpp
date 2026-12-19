@@ -88,7 +88,8 @@ namespace OpenWifi {
 		if (grant_type == OIDCService::LOGIN_CODE_GRANT) {
 			SecurityObjects::UserInfoAndPolicy UInfo;
 			RESTAPI::Errors::msg Error{RESTAPI::Errors::SUCCESS};
-			if (!OIDCService()->RedeemLoginCode(GetS("code", Obj), UInfo, Error)) {
+			if (!OIDCService()->RedeemLoginCode(GetS("code", Obj), GetS("code_verifier", Obj),
+												UInfo, Error)) {
 				return UnAuthorized(Error);
 			}
 			Poco::JSON::Object Answer;

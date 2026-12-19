@@ -17,23 +17,35 @@ Examples for specific providers are at the end of this document.
 ## Redirect flow
 
 ```
-UI ── GET /api/v1/oidc/login?returnTo=<ui> ──> OWSEC ── 302 ──> identity provider (login)
-IdP ── 302 /api/v1/oidc/callback?code&state ──> OWSEC
-     OWSEC: code -> tokens (client secret + PKCE), validates id_token, calls userinfo,
-            finds/creates the user
+UI: verifier = random, kept in sessionStorage
+UI ── GET /api/v1/oidc/login?returnTo=<ui>&code_challenge=S256(verifier) ──> OWSEC
+OWSEC ── 302 + Set-Cookie owsec_oidc=<encrypted login state> ──> identity provider (login)
+IdP ── 302 /api/v1/oidc/callback?code&state (+ cookie) ──> OWSEC
+     OWSEC: checks state against the cookie, code -> tokens (client secret + PKCE),
+            validates id_token, calls userinfo, finds/creates the user
 OWSEC ── 302 <ui>?oidc_code=<one-time code> ──> UI
-UI ── POST /api/v1/oauth2?grant_type=oidc_code {"code": "..."} ──> WebToken
+UI ── POST /api/v1/oauth2?grant_type=oidc_code {"code": "...", "code_verifier": "..."} ──> WebToken
 ```
 
+* `/oidc/login` keeps **no server-side state**, so unauthenticated clients cannot fill a table and
+  lock out real logins. The nonce, PKCE verifier, `returnTo` and the UI's challenge travel in the
+  `owsec_oidc` cookie: AES-256-GCM encrypted, HttpOnly, `SameSite=Lax`, `Secure` with an https
+  redirect URI, path `/api/v1/oidc`, valid for 10 minutes and cleared by the callback. The
+  callback only accepts a `state` that matches the cookie, so it only works in the browser that
+  started the login.
 * The `oidc_code` is single use and valid for 60 seconds, so the bearer token never appears in a URL.
+  It can only be redeemed with the `code_verifier` whose S256 challenge the UI sent to
+  `/oidc/login`. A code that an attacker obtained for their own account is useless in a victim's
+  browser, which closes login CSRF. A wrong verifier also uses up the code.
 * Errors come back as `<ui>?oidc_error=<reason>`. The reason is either a short string
   (`invalid_state`, `idp_access_denied`, `token_exchange_failed`, `invalid_id_token`, ...) or an
   OWSEC error number (`1503` no e-mail, `1504` no role, `1505` organization not allowed,
-  `1509` identity conflict, `15` suspended).
+  `1509` identity conflict, `1510` e-mail already in use, `15` suspended).
 * `returnTo` must have the same scheme, host and port as `openwifi.system.uri.ui` or one of the
   entries in `oidc.ui.allowed`.
-* Pending logins and one-time codes are kept **in memory**. With more than one OWSEC replica, use sticky
-  sessions for `/api/v1/oidc/*` and `/api/v1/oauth2?grant_type=oidc_code`.
+* One-time codes are kept **in memory**, and the cookie key is random per start unless
+  `oidc.state.key` is set. With more than one OWSEC replica, set the same `oidc.state.key` on all
+  of them and use sticky sessions for `/api/v1/oauth2?grant_type=oidc_code`.
 
 ## Token exchange (NextAuth)
 
@@ -137,10 +149,16 @@ A claim name is first looked up as written, so names with dots such as
 
 1. A user is matched on the OIDC subject: `oauthType = "oidc"` and `oauthUserInfo = <sub>`.
    The `sub` is stable per provider; e-mail addresses can change, so they are not the key.
-2. If there's no match and `oidc.link.by.email = true`, an existing OWSEC user with the same e-mail
-   is linked to the subject. That user keeps their password, if they have one. If the account is
-   already linked to a *different* subject, the login is refused (`1509`).
-   Only enable this if the provider verifies e-mail addresses.
+2. If there's no match but an OWSEC user with the same e-mail exists, the login is refused
+   (`1510`), unless linking is allowed. Linking gives that account to whoever controls the IdP
+   identity and skips OWSEC's MFA, so it is **off by default** (`oidc.link.by.email = false`). When
+   it is on, OWSEC only links if:
+   - the IdP sends `email_verified: true`;
+   - the account is not `root`;
+   - the account has no MFA enabled.
+   The linked user keeps their password, if they have one. An account that is already linked to a
+   *different* subject is refused (`1509`). Only turn linking on for an IdP you trust to verify
+   e-mail addresses.
 3. Otherwise a new user is created without a password, so they can only log in through OIDC. The
    new user gets:
    - the e-mail from `oidc.claim.email`, and a name from `oidc.claim.name` or from
@@ -154,8 +172,9 @@ A claim name is first looked up as written, so names with dots such as
    - When several roles match, the highest wins: admin > noc > csr > installer > accounting > partner > subscriber.
    - `root` can never be granted through OIDC.
    - If no value matches, `oidc.role.default` is used. If that is empty, a new user is refused (`1504`).
-5. With `oidc.role.sync = true`, an existing OIDC user's role is updated on every login, but only when one of their
-   values explicitly maps to a role. Root users are never changed.
+5. With `oidc.role.sync = true`, the role of a user that OIDC created is updated on every login,
+   but only when one of their values explicitly maps to a role. Linked accounts (which have a
+   password) keep the role managed in OWSEC, and root users are never changed.
 6. `oidc.allowed.organizations` restricts logins to the listed values of the `oidc.claim.organization`
    claim (compared case-insensitively). Setting it without `oidc.claim.organization` disables OIDC login,
    so a typo cannot open the door to everyone.
@@ -179,12 +198,13 @@ A claim name is first looked up as written, so names with dots such as
 | `oidc.claim.email` | `OIDC_CLAIM_EMAIL` | `email` | |
 | `oidc.claim.name` | `OIDC_CLAIM_NAME` | `name` | Falls back to `given_name` + `family_name` |
 | `oidc.claim.organization` | `OIDC_CLAIM_ORGANIZATION` | | Claim checked against `oidc.allowed.organizations` |
-| `oidc.link.by.email` | `OIDC_LINK_BY_EMAIL` | `true` | |
+| `oidc.link.by.email` | `OIDC_LINK_BY_EMAIL` | `false` | Link existing accounts by e-mail; see *Users and roles* |
 | `oidc.role.default` | `OIDC_ROLE_DEFAULT` | | e.g. `csr`; `root` is not accepted |
 | `oidc.role.sync` | `OIDC_ROLE_SYNC` | `true` | |
 | `oidc.role.map.<role>` | `OIDC_ROLE_MAP_ADMIN`, `_NOC`, `_CSR`, `_INSTALLER`, `_ACCOUNTING` | | `partner`/`subscriber` can be set in the properties file |
 | `oidc.allowed.organizations` | `OIDC_ALLOWED_ORGANIZATIONS` | | Comma separated; empty = any |
 | `oidc.user.owner` | `OIDC_USER_OWNER` | | Owner (entity) assigned to new users |
+| `oidc.state.key` | `OIDC_STATE_KEY` | random per start | Key (any string, hashed with SHA-256) for the login state cookie; set the same value on all replicas |
 | `oidc.allow.insecure` | `OIDC_ALLOW_INSECURE` | `false` | Allows `http://` IdP and UI URLs. **Local testing only.** |
 
 Outbound calls to the IdP use TLS with strict certificate checks against the system CA store.

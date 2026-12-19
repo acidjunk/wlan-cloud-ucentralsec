@@ -36,6 +36,7 @@ namespace OpenWifi {
 		static const std::string ID_TOKEN_TYPE;
 		static const std::string LOGIN_CODE_GRANT;
 		static const std::string OAUTH_TYPE;
+		static const std::string STATE_COOKIE;
 
 		static auto instance() {
 			static auto instance_ = new OIDCService;
@@ -47,18 +48,30 @@ namespace OpenWifi {
 
 		[[nodiscard]] inline bool Enabled() const { return Enabled_; }
 
-		//	Redirect flow, step 1: returns the IdP authorize URL to redirect the browser to.
-		bool BuildAuthorizeRedirect(const std::string &ReturnTo, std::string &RedirectURL,
+		//	Redirect flow, step 1: returns the IdP authorize URL to redirect the browser to, and the
+		//	value of the state cookie to set. OWSEC keeps no server-side state for this step: the
+		//	nonce, PKCE verifier, returnTo and the UI's code challenge travel in an encrypted,
+		//	HttpOnly cookie, which also ties the callback to the browser that started the login.
+		//	UIChallenge is the S256 challenge of a verifier the UI keeps, see RedeemLoginCode.
+		bool BuildAuthorizeRedirect(const std::string &ReturnTo, const std::string &UIChallenge,
+									std::string &RedirectURL, std::string &StateCookie,
 									RESTAPI::Errors::msg &Error);
 
 		//	Redirect flow, step 2: handles the IdP callback. Always produces a URL to send the
 		//	browser to: the UI with either ?oidc_code=... or ?oidc_error=...
 		void HandleCallback(const std::string &Code, const std::string &State,
-							const std::string &IdPError, std::string &RedirectURL);
+							const std::string &IdPError, const std::string &StateCookie,
+							std::string &RedirectURL);
 
-		//	Redirect flow, step 3: the UI redeems the one-time code for an OWSEC token.
-		bool RedeemLoginCode(const std::string &Code, SecurityObjects::UserInfoAndPolicy &UInfo,
+		//	Redirect flow, step 3: the UI redeems the one-time code for an OWSEC token. Verifier
+		//	must match the UIChallenge given in step 1, so a code only works in the browser that
+		//	started the login (no login CSRF).
+		bool RedeemLoginCode(const std::string &Code, const std::string &Verifier,
+							 SecurityObjects::UserInfoAndPolicy &UInfo,
 							 RESTAPI::Errors::msg &Error);
+
+		//	Set-Cookie header value for the state cookie; an empty value clears the cookie.
+		[[nodiscard]] std::string StateCookieHeader(const std::string &Value) const;
 
 		//	Token exchange (RFC 8693) for trusted backends such as a NextAuth server.
 		bool ExchangeIdToken(const std::string &IdToken, const std::string &AccessToken,
@@ -68,14 +81,17 @@ namespace OpenWifi {
 
 	  private:
 		struct PendingLogin {
+			std::string State;
 			std::string Nonce;
 			std::string Verifier;
 			std::string ReturnTo;
+			std::string UIChallenge;
 			std::uint64_t Created = 0;
 		};
 
 		struct LoginCode {
 			std::string UserId;
+			std::string UIChallenge;
 			std::uint64_t Created = 0;
 		};
 
@@ -90,7 +106,7 @@ namespace OpenWifi {
 		std::vector<std::string> AllowedUIs_;
 		std::set<std::string> ExchangeAudiences_;
 		std::string ExchangeSecret_;
-		bool LinkByEmail_ = true;
+		bool LinkByEmail_ = false;
 		bool RoleSync_ = true;
 		std::string DefaultRole_;
 		std::vector<std::pair<SecurityObjects::USER_ROLE, std::set<std::string>>> RoleMap_;
@@ -112,12 +128,15 @@ namespace OpenWifi {
 		std::map<std::string, Poco::SharedPtr<Poco::Crypto::RSAKey>> Keys_;
 		std::uint64_t KeysLoaded_ = 0;
 
-		std::map<std::string, PendingLogin> PendingLogins_;
+		//	AES-256-GCM key for the state cookie.
+		std::vector<unsigned char> StateKey_;
+
+		//	One-time codes. Only created after a successful IdP login, so unauthenticated
+		//	clients cannot fill this table.
 		std::map<std::string, LoginCode> LoginCodes_;
 
 		static constexpr std::uint64_t PendingLoginTTL = 10 * 60;
 		static constexpr std::uint64_t LoginCodeTTL = 60;
-		static constexpr std::size_t MaxPending = 10000;
 		static constexpr std::uint64_t ClockSkew = 120;
 
 		bool LoadDiscovery();
@@ -134,6 +153,9 @@ namespace OpenWifi {
 		SecurityObjects::USER_ROLE MapRole(const Poco::JSON::Object::Ptr &Claims, bool &Matched);
 		bool IssueToken(SecurityObjects::UserInfo &User, SecurityObjects::UserInfoAndPolicy &UInfo,
 						RESTAPI::Errors::msg &Error);
+
+		std::string SealPendingLogin(const PendingLogin &P) const;
+		bool OpenPendingLogin(const std::string &Cookie, PendingLogin &P) const;
 
 		bool IsAllowedReturnTo(const std::string &URL) const;
 		void ExpireEntries();

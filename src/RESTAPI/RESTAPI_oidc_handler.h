@@ -26,6 +26,6 @@ namespace OpenWifi {
 		void DoPut() final{};
 
 	  private:
-		void Redirect(const std::string &URL);
+		void Redirect(const std::string &URL, const std::string &SetCookie);
 	};
 } // namespace OpenWifi

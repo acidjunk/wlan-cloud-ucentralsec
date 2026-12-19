@@ -142,8 +142,12 @@ components:
       properties:
         code:
           type: string
+        code_verifier:
+          type: string
+          description: The verifier whose S256 challenge was passed to /oidc/login.
       required:
         - code
+        - code_verifier
 
     OIDCTokenExchangeRequest:
       description: >-
@@ -925,9 +929,19 @@ paths:
           schema:
             type: string
           required: false
+        - in: query
+          name: code_challenge
+          description: >-
+            S256 challenge (base64url SHA-256, 43 characters) of a random verifier the UI keeps.
+            The resulting oidc_code can only be redeemed with that verifier.
+          schema:
+            type: string
+          required: true
       responses:
         302:
-          description: Redirect to the identity provider.
+          description: >-
+            Redirect to the identity provider. Sets the HttpOnly cookie owsec_oidc, which holds
+            the encrypted login state and must come back on /oidc/callback.
         400:
           $ref: '#/components/responses/BadRequest'
         403:

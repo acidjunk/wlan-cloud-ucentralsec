@@ -8,6 +8,8 @@
 #include "OIDCService.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <memory>
 #include <sstream>
 
@@ -48,6 +50,7 @@ namespace OpenWifi {
 	const std::string OIDCService::ID_TOKEN_TYPE{"urn:ietf:params:oauth:token-type:id_token"};
 	const std::string OIDCService::LOGIN_CODE_GRANT{"oidc_code"};
 	const std::string OIDCService::OAUTH_TYPE{"oidc"};
+	const std::string OIDCService::STATE_COOKIE{"owsec_oidc"};
 
 	namespace {
 
@@ -97,6 +100,88 @@ namespace OpenWifi {
 			for (std::size_t i = 0; i < A.size(); ++i)
 				R |= (unsigned char)(A[i] ^ B[i]);
 			return R == 0;
+		}
+
+		//	An S256 PKCE challenge: base64url of a SHA-256 digest, so 43 characters.
+		bool IsS256Challenge(const std::string &C) {
+			return C.size() == 43 && std::all_of(C.begin(), C.end(), [](char c) {
+					   return std::isalnum((unsigned char)c) || c == '-' || c == '_';
+				   });
+		}
+
+		constexpr std::size_t GcmIvLen = 12;
+		constexpr std::size_t GcmTagLen = 16;
+
+		//	AES-256-GCM. Result: base64url(iv | ciphertext | tag).
+		std::string Seal(const std::vector<unsigned char> &Key, const std::string &Plain) {
+			std::vector<unsigned char> Out(GcmIvLen + Plain.size() + GcmTagLen);
+			if (RAND_bytes(Out.data(), (int)GcmIvLen) != 1)
+				throw Poco::RuntimeException("RAND_bytes failed");
+			EVP_CIPHER_CTX *Ctx = EVP_CIPHER_CTX_new();
+			int Len = 0;
+			std::size_t Total = 0;
+			bool OK =
+				Ctx != nullptr &&
+				EVP_EncryptInit_ex(Ctx, EVP_aes_256_gcm(), nullptr, Key.data(), Out.data()) == 1 &&
+				EVP_EncryptUpdate(Ctx, Out.data() + GcmIvLen, &Len,
+								  reinterpret_cast<const unsigned char *>(Plain.data()),
+								  (int)Plain.size()) == 1;
+			Total = OK ? (std::size_t)Len : 0;
+			OK = OK && EVP_EncryptFinal_ex(Ctx, Out.data() + GcmIvLen + Total, &Len) == 1;
+			Total += OK ? (std::size_t)Len : 0;
+			OK = OK && EVP_CIPHER_CTX_ctrl(Ctx, EVP_CTRL_GCM_GET_TAG, (int)GcmTagLen,
+										   Out.data() + GcmIvLen + Total) == 1;
+			EVP_CIPHER_CTX_free(Ctx);
+			if (!OK)
+				throw Poco::RuntimeException("AES-GCM encryption failed");
+			Out.resize(GcmIvLen + Total + GcmTagLen);
+			return Base64UrlEncode(Out.data(), Out.size());
+		}
+
+		bool Unseal(const std::vector<unsigned char> &Key, const std::string &Sealed,
+					std::string &Plain) {
+			std::string In;
+			try {
+				In = Base64UrlDecode(Sealed);
+			} catch (...) {
+				return false;
+			}
+			if (In.size() < GcmIvLen + GcmTagLen)
+				return false;
+			const auto *P = reinterpret_cast<const unsigned char *>(In.data());
+			auto CtLen = In.size() - GcmIvLen - GcmTagLen;
+			std::vector<unsigned char> Tag(P + GcmIvLen + CtLen, P + In.size());
+			std::vector<unsigned char> Out(CtLen + GcmTagLen);
+			EVP_CIPHER_CTX *Ctx = EVP_CIPHER_CTX_new();
+			int Len = 0;
+			std::size_t Total = 0;
+			bool OK = Ctx != nullptr &&
+					  EVP_DecryptInit_ex(Ctx, EVP_aes_256_gcm(), nullptr, Key.data(), P) == 1 &&
+					  EVP_DecryptUpdate(Ctx, Out.data(), &Len, P + GcmIvLen, (int)CtLen) == 1;
+			Total = OK ? (std::size_t)Len : 0;
+			OK = OK &&
+				 EVP_CIPHER_CTX_ctrl(Ctx, EVP_CTRL_GCM_SET_TAG, (int)GcmTagLen, Tag.data()) == 1 &&
+				 EVP_DecryptFinal_ex(Ctx, Out.data() + Total, &Len) == 1;
+			Total += OK ? (std::size_t)Len : 0;
+			EVP_CIPHER_CTX_free(Ctx);
+			if (!OK)
+				return false;
+			Plain.assign(reinterpret_cast<const char *>(Out.data()), Total);
+			return true;
+		}
+
+		//	email_verified may be a JSON boolean or the string "true".
+		bool EmailVerified(const Poco::JSON::Object::Ptr &Claims) {
+			if (Claims.isNull() || !Claims->has("email_verified"))
+				return false;
+			auto V = Claims->get("email_verified");
+			try {
+				if (V.type() == typeid(bool))
+					return V.extract<bool>();
+				return Poco::toLower(V.toString()) == "true";
+			} catch (...) {
+				return false;
+			}
 		}
 
 		std::set<std::string> SplitList(const std::string &S) {
@@ -233,12 +318,24 @@ namespace OpenWifi {
 
 		ExchangeAudiences_ = SplitList(MicroServiceConfigGetString("oidc.exchange.audiences", ""));
 		ExchangeSecret_ = MicroServiceConfigGetString("oidc.exchange.secret", "");
-		LinkByEmail_ = MicroServiceConfigGetBool("oidc.link.by.email", true);
+		LinkByEmail_ = MicroServiceConfigGetBool("oidc.link.by.email", false);
 		RoleSync_ = MicroServiceConfigGetBool("oidc.role.sync", true);
 		DefaultRole_ = MicroServiceConfigGetString("oidc.role.default", "");
 		AllowedOrganizations_ =
 			SplitList(MicroServiceConfigGetString("oidc.allowed.organizations", ""));
 		UserOwner_ = MicroServiceConfigGetString("oidc.user.owner", "");
+
+		//	Key for the encrypted state cookie. Random per process unless configured; set
+		//	oidc.state.key on all replicas when more than one OWSEC serves /api/v1/oidc.
+		StateKey_.assign(SHA256_DIGEST_LENGTH, 0);
+		auto StateKey = MicroServiceConfigGetString("oidc.state.key", "");
+		if (StateKey.empty()) {
+			if (RAND_bytes(StateKey_.data(), (int)StateKey_.size()) != 1)
+				throw Poco::RuntimeException("RAND_bytes failed");
+		} else {
+			SHA256(reinterpret_cast<const unsigned char *>(StateKey.data()), StateKey.size(),
+				   StateKey_.data());
+		}
 
 		//	Claim names differ per identity provider. An empty value means the default.
 		auto ClaimName = [](const std::string &Key, const std::string &Default) {
@@ -667,11 +764,29 @@ namespace OpenWifi {
 		auto &DB = StorageService()->UserDB();
 		bool Found = DB.GetRecord("oauthUserInfo", Sub, User) && User.oauthType == OAUTH_TYPE;
 
-		if (!Found && LinkByEmail_ && !Email.empty() && DB.GetUserByEmail(Email, User)) {
-			if (User.oauthType == OAUTH_TYPE && User.oauthUserInfo != Sub) {
+		if (!Found && !Email.empty() && DB.GetUserByEmail(Email, User)) {
+			//	An account with this e-mail exists but is not linked to this subject. Linking hands
+			//	the account to whoever controls the IdP identity and skips OWSEC's MFA, so it is
+			//	off by default, needs a verified e-mail, and never applies to root or MFA accounts.
+			if (User.oauthType == OAUTH_TYPE) {
 				poco_warning(Logger(),
 							 fmt::format("User {} is linked to another OIDC subject.", Email));
 				Error = RESTAPI::Errors::OIDC_IDENTITY_CONFLICT;
+				return false;
+			}
+			std::string Refused;
+			if (!LinkByEmail_)
+				Refused = "oidc.link.by.email is off";
+			else if (!EmailVerified(Claims))
+				Refused = "the IdP did not mark the e-mail address as verified";
+			else if (User.userRole == SecurityObjects::ROOT)
+				Refused = "root accounts are never linked";
+			else if (User.userTypeProprietaryInfo.mfa.enabled)
+				Refused = "the account has MFA enabled";
+			if (!Refused.empty()) {
+				poco_warning(Logger(), fmt::format("Not linking existing user {} to OIDC: {}.",
+												   Email, Refused));
+				Error = RESTAPI::Errors::OIDC_EMAIL_IN_USE;
 				return false;
 			}
 			User.oauthType = OAUTH_TYPE;
@@ -726,10 +841,11 @@ namespace OpenWifi {
 			return true;
 		}
 
-		//	Existing user: keep the role in sync with the IdP, but only when a value of the
-		//	roles claim explicitly maps to a role, and never touch ROOT accounts.
-		if (RoleSync_ && RoleMatched && User.userRole != SecurityObjects::ROOT &&
-			User.userRole != Role) {
+		//	Existing user: keep the role in sync with the IdP, but only for accounts OIDC created
+		//	(no password), only when a value of the roles claim explicitly maps to a role, and
+		//	never for ROOT. Linked accounts keep the role managed in OWSEC.
+		if (RoleSync_ && RoleMatched && User.currentPassword.empty() &&
+			User.userRole != SecurityObjects::ROOT && User.userRole != Role) {
 			poco_information(Logger(), fmt::format("Updating role of {} from {} to {}.", User.email,
 												   SecurityObjects::UserTypeToString(User.userRole),
 												   SecurityObjects::UserTypeToString(Role)));
@@ -775,12 +891,6 @@ namespace OpenWifi {
 
 	void OIDCService::ExpireEntries() {
 		auto Now = Utils::Now();
-		for (auto It = PendingLogins_.begin(); It != PendingLogins_.end();) {
-			if (Now - It->second.Created > PendingLoginTTL)
-				It = PendingLogins_.erase(It);
-			else
-				++It;
-		}
 		for (auto It = LoginCodes_.begin(); It != LoginCodes_.end();) {
 			if (Now - It->second.Created > LoginCodeTTL)
 				It = LoginCodes_.erase(It);
@@ -795,8 +905,50 @@ namespace OpenWifi {
 		return WithQuery(Target, "oidc_error", Reason);
 	}
 
+	std::string OIDCService::SealPendingLogin(const PendingLogin &P) const {
+		Poco::JSON::Object O;
+		O.set("s", P.State);
+		O.set("n", P.Nonce);
+		O.set("v", P.Verifier);
+		O.set("r", P.ReturnTo);
+		O.set("c", P.UIChallenge);
+		O.set("t", P.Created);
+		std::ostringstream os;
+		O.stringify(os);
+		return Seal(StateKey_, os.str());
+	}
+
+	bool OIDCService::OpenPendingLogin(const std::string &Cookie, PendingLogin &P) const {
+		std::string Plain;
+		if (Cookie.empty() || !Unseal(StateKey_, Cookie, Plain))
+			return false;
+		try {
+			auto O = ParseObject(Plain);
+			P.State = O->optValue<std::string>("s", "");
+			P.Nonce = O->optValue<std::string>("n", "");
+			P.Verifier = O->optValue<std::string>("v", "");
+			P.ReturnTo = O->optValue<std::string>("r", "");
+			P.UIChallenge = O->optValue<std::string>("c", "");
+			P.Created = O->optValue<std::uint64_t>("t", 0);
+		} catch (...) {
+			return false;
+		}
+		auto Now = Utils::Now();
+		return !P.State.empty() && !P.Nonce.empty() && !P.Verifier.empty() &&
+			   P.Created <= Now + ClockSkew && Now - P.Created <= PendingLoginTTL;
+	}
+
+	std::string OIDCService::StateCookieHeader(const std::string &Value) const {
+		auto H = fmt::format("{}={}; Path=/api/v1/oidc; Max-Age={}; HttpOnly; SameSite=Lax",
+							 STATE_COOKIE, Value, Value.empty() ? 0 : PendingLoginTTL);
+		if (Poco::startsWith(RedirectURI_, std::string("https://")))
+			H += "; Secure";
+		return H;
+	}
+
 	bool OIDCService::BuildAuthorizeRedirect(const std::string &ReturnToIn,
-											 std::string &RedirectURL,
+											 const std::string &UIChallenge,
+											 std::string &RedirectURL, std::string &StateCookie,
 											 RESTAPI::Errors::msg &Error) {
 		if (!Enabled_) {
 			Error = RESTAPI::Errors::OIDC_DISABLED;
@@ -807,34 +959,31 @@ namespace OpenWifi {
 			Error = RESTAPI::Errors::OIDC_INVALID_RETURN_URI;
 			return false;
 		}
+		if (!IsS256Challenge(UIChallenge)) {
+			Error = RESTAPI::Errors::OIDC_CHALLENGE_INVALID;
+			return false;
+		}
 		if (!LoadDiscovery()) {
 			Error = RESTAPI::Errors::OIDC_IDP_UNREACHABLE;
 			return false;
 		}
 
+		//	No server-side state: everything the callback needs is in the encrypted cookie.
 		PendingLogin P;
+		P.State = RandomToken();
 		P.Nonce = RandomToken();
 		P.Verifier = RandomToken(48);
 		P.ReturnTo = ReturnTo;
+		P.UIChallenge = UIChallenge;
 		P.Created = Utils::Now();
-		auto State = RandomToken();
-
-		{
-			std::lock_guard G(Mutex_);
-			ExpireEntries();
-			if (PendingLogins_.size() >= MaxPending) {
-				Error = RESTAPI::Errors::RATE_LIMIT_EXCEEDED;
-				return false;
-			}
-			PendingLogins_[State] = P;
-		}
+		StateCookie = SealPendingLogin(P);
 
 		Poco::URI U(AuthorizationEndpoint_);
 		U.addQueryParameter("response_type", "code");
 		U.addQueryParameter("client_id", ClientId_);
 		U.addQueryParameter("redirect_uri", RedirectURI_);
 		U.addQueryParameter("scope", Scopes_);
-		U.addQueryParameter("state", State);
+		U.addQueryParameter("state", P.State);
 		U.addQueryParameter("nonce", P.Nonce);
 		U.addQueryParameter("code_challenge", PkceChallenge(P.Verifier));
 		U.addQueryParameter("code_challenge_method", "S256");
@@ -843,25 +992,16 @@ namespace OpenWifi {
 	}
 
 	void OIDCService::HandleCallback(const std::string &Code, const std::string &State,
-									 const std::string &IdPError, std::string &RedirectURL) {
-		PendingLogin P;
-		bool Known = false;
-		{
-			std::lock_guard G(Mutex_);
-			ExpireEntries();
-			auto It = PendingLogins_.find(State);
-			if (It != PendingLogins_.end()) {
-				P = It->second;
-				PendingLogins_.erase(It); //	single use
-				Known = true;
-			}
-		}
-
+									 const std::string &IdPError, const std::string &StateCookie,
+									 std::string &RedirectURL) {
 		if (!Enabled_) {
 			RedirectURL = UIErrorRedirect("", "disabled");
 			return;
 		}
-		if (!Known) {
+		//	The state must match the cookie of the browser that started this login.
+		PendingLogin P;
+		if (!OpenPendingLogin(StateCookie, P) || State.empty() ||
+			!ConstantTimeEquals(State, P.State) || !IsAllowedReturnTo(P.ReturnTo)) {
 			RedirectURL = UIErrorRedirect("", "invalid_state");
 			return;
 		}
@@ -906,13 +1046,14 @@ namespace OpenWifi {
 		auto LoginCodeValue = RandomToken();
 		{
 			std::lock_guard G(Mutex_);
-			LoginCodes_[LoginCodeValue] = LoginCode{User.id, Utils::Now()};
+			ExpireEntries();
+			LoginCodes_[LoginCodeValue] = LoginCode{User.id, P.UIChallenge, Utils::Now()};
 		}
 		poco_information(Logger(), fmt::format("OIDC login for {} completed.", User.email));
 		RedirectURL = WithQuery(P.ReturnTo, "oidc_code", LoginCodeValue);
 	}
 
-	bool OIDCService::RedeemLoginCode(const std::string &Code,
+	bool OIDCService::RedeemLoginCode(const std::string &Code, const std::string &Verifier,
 									  SecurityObjects::UserInfoAndPolicy &UInfo,
 									  RESTAPI::Errors::msg &Error) {
 		if (!Enabled_) {
@@ -928,8 +1069,14 @@ namespace OpenWifi {
 				Error = RESTAPI::Errors::OIDC_CODE_INVALID;
 				return false;
 			}
+			auto Challenge = It->second.UIChallenge;
 			UserId = It->second.UserId;
-			LoginCodes_.erase(It); //	single use
+			LoginCodes_.erase(It); //	single use, also when the verifier is wrong
+			if (Verifier.empty() || !ConstantTimeEquals(PkceChallenge(Verifier), Challenge)) {
+				poco_warning(Logger(), "oidc_code redeemed with a wrong code_verifier.");
+				Error = RESTAPI::Errors::OIDC_CODE_INVALID;
+				return false;
+			}
 		}
 		SecurityObjects::UserInfo User;
 		if (!StorageService()->UserDB().GetUserById(UserId, User)) {
