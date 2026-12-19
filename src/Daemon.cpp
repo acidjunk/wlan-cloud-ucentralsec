@@ -21,6 +21,7 @@
 
 #include "ActionLinkManager.h"
 #include "AuthService.h"
+#include "OIDCService.h"
 #include "SMSSender.h"
 #include "SMTPMailerService.h"
 #include "StorageService.h"
@@ -34,12 +35,12 @@ namespace OpenWifi {
 
 	class Daemon *Daemon::instance() {
 		if (instance_ == nullptr) {
-			instance_ =
-				new Daemon(vDAEMON_PROPERTIES_FILENAME, vDAEMON_ROOT_ENV_VAR,
-						   vDAEMON_CONFIG_ENV_VAR, vDAEMON_APP_NAME, vDAEMON_BUS_TIMER,
-						   SubSystemVec{StorageService(), SMSSender(), AuthService(), ActionLinkManager(),
-										SMTPMailerService(), RESTAPI_RateLimiter(), TotpCache(),
-										UI_WebSocketClientServer(), SecretStore()});
+			instance_ = new Daemon(
+				vDAEMON_PROPERTIES_FILENAME, vDAEMON_ROOT_ENV_VAR, vDAEMON_CONFIG_ENV_VAR,
+				vDAEMON_APP_NAME, vDAEMON_BUS_TIMER,
+				SubSystemVec{StorageService(), SMSSender(), AuthService(), OIDCService(),
+							 ActionLinkManager(), SMTPMailerService(), RESTAPI_RateLimiter(),
+							 TotpCache(), UI_WebSocketClientServer(), SecretStore()});
 		}
 		return instance_;
 	}
